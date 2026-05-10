@@ -159,10 +159,10 @@ const KeyboardAccessoryBar = {
 
     switch (action) {
       case 'scroll-up':
-        this.sendKey('\x1b[A');
+        this.sendScrollKey('up');
         break;
       case 'scroll-down':
-        this.sendKey('\x1b[B');
+        this.sendScrollKey('down');
         break;
       case 'arrow-left':
         this.sendKey('\x1b[D');
@@ -262,6 +262,17 @@ const KeyboardAccessoryBar = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input: escapeSequence })
     }).catch(() => {});
+  },
+
+  /** Send scroll input appropriate for the active terminal application. */
+  sendScrollKey(direction) {
+    const session = app.activeSessionId ? app.sessions?.get(app.activeSessionId) : null;
+    if (session?.mode !== 'opencode') {
+      this.sendKey(direction === 'up' ? '\x1b[A' : '\x1b[B');
+      return;
+    }
+
+    app.sendOpenCodeWheel(direction);
   },
 
   /** Read clipboard and send contents as input */

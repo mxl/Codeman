@@ -232,11 +232,10 @@ Object.assign(CodemanApp.prototype, {
       { passive: false }
     );
 
-    // Touch scrolling — use terminal.scrollLines() for all devices.
-    // xterm.js DOM renderer doesn't populate xterm-viewport's scroll area,
-    // so native CSS scrolling (overflow-y: scroll + touch-action: pan-y)
-    // has nothing to scroll. Instead, convert touch deltas into scrollLines()
-    // calls, matching the wheel handler above.
+    // Touch scrolling.
+    // Non-OpenCode sessions use xterm scrollback. OpenCode owns its conversation
+    // history inside a Bubble Tea TUI, so swipes must be sent as terminal mouse
+    // wheel events instead of Up/Down keys (which navigate prompt history).
     {
       const cellHeight = () => this.terminal._core?._renderService?.dimensions?.css?.cell?.height || 13;
       let touchLastY = 0;
@@ -245,6 +244,39 @@ Object.assign(CodemanApp.prototype, {
       let scrollFrame = null;
       let isTouching = false;
 
+      const isOpenCodeSession = () => {
+        const session = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+        return session?.mode === 'opencode';
+      };
+
+      let openCodeScrollLines = 0;
+      let openCodeScrollFrame = null;
+      let openCodeScrollCell = null;
+
+      const sendOpenCodeScroll = (lines, touch) => {
+        if (!this.activeSessionId || lines === 0) return;
+        openCodeScrollLines += lines;
+        if (touch) openCodeScrollCell = this.getTerminalCellFromClientPoint(touch.clientX, touch.clientY);
+        if (openCodeScrollFrame) return;
+
+        openCodeScrollFrame = requestAnimationFrame(() => {
+          openCodeScrollFrame = null;
+          const queuedLines = Math.trunc(openCodeScrollLines);
+          openCodeScrollLines = 0;
+          const repeat = Math.min(Math.abs(queuedLines), 8);
+          this.sendOpenCodeWheel(queuedLines > 0 ? 'down' : 'up', repeat, openCodeScrollCell);
+        });
+      };
+
+      const scrollByLines = (lines, touch) => {
+        if (lines === 0) return;
+        if (isOpenCodeSession()) {
+          sendOpenCodeScroll(lines, touch);
+        } else {
+          this.terminal.scrollLines(lines);
+        }
+      };
+
       const scrollLoop = (timestamp) => {
         const dt = lastTime ? (timestamp - lastTime) / 16.67 : 1;
         lastTime = timestamp;
@@ -252,7 +284,7 @@ Object.assign(CodemanApp.prototype, {
         if (!isTouching && Math.abs(velocity) > 0.3) {
           // Momentum phase — convert pixel velocity to lines
           const lines = Math.round(velocity / cellHeight());
-          if (lines !== 0) this.terminal.scrollLines(lines);
+          scrollByLines(lines);
           velocity *= 0.92;
           scrollFrame = requestAnimationFrame(scrollLoop);
         } else if (!isTouching) {
@@ -300,7 +332,7 @@ Object.assign(CodemanApp.prototype, {
             const ch = cellHeight();
             const lines = Math.trunc(pixelAccum / ch);
             if (lines !== 0) {
-              this.terminal.scrollLines(lines);
+              scrollByLines(lines, ev.touches[0]);
               pixelAccum -= lines * ch;
             }
           }
@@ -312,7 +344,7 @@ Object.assign(CodemanApp.prototype, {
         'touchend',
         () => {
           isTouching = false;
-          if (!scrollFrame && Math.abs(velocity) > 0.3) {
+          if (!isOpenCodeSession() && !scrollFrame && Math.abs(velocity) > 0.3) {
             scrollFrame = requestAnimationFrame(scrollLoop);
           }
           // Tap (no scroll): refocus xterm's hidden textarea so keyboard input
@@ -664,6 +696,46 @@ Object.assign(CodemanApp.prototype, {
         }
       }
     });
+  },
+
+  getTerminalCellFromClientPoint(clientX, clientY) {
+    const fallback = this.getTerminalCenterCell();
+    if (!this.terminal) return fallback;
+    try {
+      const container = document.getElementById('terminalContainer');
+      const rect = container?.getBoundingClientRect();
+      const cell = this.terminal._core?._renderService?.dimensions?.css?.cell;
+      if (!rect || !cell?.width || !cell?.height) return fallback;
+
+      const x = Math.floor((clientX - rect.left) / cell.width) + 1;
+      const y = Math.floor((clientY - rect.top) / cell.height) + 1;
+      return {
+        x: Math.max(1, Math.min(this.terminal.cols, x)),
+        y: Math.max(1, Math.min(this.terminal.rows, y)),
+      };
+    } catch {
+      return fallback;
+    }
+  },
+
+  getTerminalCenterCell() {
+    return {
+      x: Math.max(1, Math.floor((this.terminal?.cols || 1) / 2)),
+      y: Math.max(1, Math.floor((this.terminal?.rows || 1) / 2)),
+    };
+  },
+
+  sendOpenCodeWheel(direction, repeat = 1, cell = null) {
+    if (!this.activeSessionId) return;
+    const button = direction === 'up' ? 64 : 65;
+    const targetCell = cell || this.getTerminalCenterCell();
+    const count = Math.max(1, Math.min(Math.floor(repeat), 8));
+    const input = `\x1b[<${button};${targetCell.x};${targetCell.y}M`.repeat(count);
+    fetch(`/api/sessions/${this.activeSessionId}/input`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input }),
+    }).catch(() => {});
   },
 
   /**
